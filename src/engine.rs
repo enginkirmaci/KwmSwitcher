@@ -5,7 +5,7 @@
 //! and receives [`UiEvent`]s back. All ddcutil traffic (slow, seconds-long)
 //! stays off the UI thread by construction.
 
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -53,6 +53,31 @@ pub struct TrackedDeviceInfo {
 
 const SWITCH_COOLDOWN: Duration = Duration::from_secs(3);
 
+/// Backoff for a switch whose DDC write failed.
+///
+/// Attaching a machine re-trains the display link, and the monitor stops
+/// answering DDC/CI for a moment: ddcutil then reports "No displays
+/// implementing DDC/CI found" and the write fails. That is transient — the
+/// same write succeeds a second later. Without a retry the engine only tried
+/// again on the next USB edge, so one hotplug race left the monitor on the
+/// wrong input until the machine was unplugged and plugged back in.
+const RETRY_DELAYS: [Duration; 4] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+];
+
+/// A switch that failed and is waiting for its next attempt.
+#[derive(Debug, Clone, Copy)]
+struct PendingSwitch {
+    input: u8,
+    is_local: bool,
+    /// Index into [`RETRY_DELAYS`] for the next attempt.
+    next_retry: usize,
+    due: Instant,
+}
+
 const STATUS_NO_TRACKED_DEVICES: &str =
     "No tracked devices configured. Open settings to select USB devices.";
 const STATUS_LOCAL_ACTIVE: &str = "Local machine active, tracked USB devices detected";
@@ -98,6 +123,10 @@ struct EngineState {
     pip_query_failed: bool,
     last_set_input: Option<u8>,
     last_switch_time: Option<Instant>,
+    /// A switch whose write failed while the display was busy re-training its
+    /// link after a hotplug; retried on a timer instead of waiting for the
+    /// next USB edge.
+    pending: Option<PendingSwitch>,
 }
 
 impl EngineState {
@@ -109,6 +138,7 @@ impl EngineState {
             pip_query_failed: false,
             last_set_input: None,
             last_switch_time: None,
+            pending: None,
         }
     }
 
@@ -189,7 +219,29 @@ fn run(
         set_status(&ui_tx, pip_status_text(&state));
     }
 
-    while let Ok(command) = cmd_rx.recv() {
+    loop {
+        // Wait for the next command, but never longer than the pending retry
+        // (if any): a failed write is retried on a timer, because the display
+        // is usually back a second later and no new USB edge will come.
+        let wait = state
+            .pending
+            .map(|pending| pending.due.saturating_duration_since(Instant::now()));
+        let command = match wait {
+            Some(wait) => match cmd_rx.recv_timeout(wait) {
+                Ok(command) => command,
+                Err(RecvTimeoutError::Timeout) => {
+                    let tracked = config.read().tracked_device_keys.clone();
+                    let now_local = count_present(&crate::usb::list_devices(), &tracked) > 0;
+                    retry_pending(now_local, monitor, &mut state, &ui_tx);
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+            },
+            None => match cmd_rx.recv() {
+                Ok(command) => command,
+                Err(_) => break,
+            },
+        };
         if !handle_command(&config, monitor, &mut state, &ui_tx, command) {
             break;
         }
@@ -225,11 +277,11 @@ fn handle_command(
         }
         EngineCommand::SwitchToLocal => {
             let target = config.read().local_input_source;
-            switch_input(monitor, state, ui_tx, target, true);
+            attempt_switch(monitor, state, ui_tx, target, true);
         }
         EngineCommand::SwitchToRemote => {
             let target = config.read().remote_input_source;
-            switch_input(monitor, state, ui_tx, target, false);
+            attempt_switch(monitor, state, ui_tx, target, false);
         }
         EngineCommand::TogglePip => {
             let target = if state.is_pip_active() {
@@ -295,13 +347,17 @@ fn count_present(devices: &[UsbDevice], tracked: &[String]) -> usize {
 }
 
 /// The unified switch routine (C# `SwitchInputAsync`).
+///
+/// Returns `true` when the monitor is now on `input_source` (the write was
+/// confirmed, could not be verified, or it was already there) and `false` when
+/// the display did not take the change, so the caller can schedule a retry.
 fn switch_input(
     monitor: &dyn Monitor,
     state: &mut EngineState,
     ui_tx: &Sender<UiEvent>,
     input_source: u8,
     is_local: bool,
-) {
+) -> bool {
     let label = if is_local { "local" } else { "remote" };
 
     if state.last_set_input == Some(input_source) {
@@ -328,7 +384,7 @@ fn switch_input(
                         isrc::input_name(input_source)
                     ),
                 );
-                return;
+                return true;
             }
         }
     }
@@ -359,6 +415,7 @@ fn switch_input(
                 "Monitor switched to {} ({label})",
                 isrc::input_name(input_source)
             );
+            true
         }
         InputSwitchOutcome::Mismatch { actual } => {
             // Keep `last_set_input` unset so the next event tries again, and
@@ -376,13 +433,21 @@ fn switch_input(
                 isrc::input_name(actual),
                 isrc::input_name(input_source)
             );
+            false
         }
         InputSwitchOutcome::Failed => {
-            set_status(ui_tx, "Failed to switch monitor input");
+            set_status(
+                ui_tx,
+                format!(
+                    "Failed to switch monitor to {}; retrying",
+                    isrc::input_name(input_source)
+                ),
+            );
             log::warn!(
                 "Failed to switch monitor to {} ({label})",
                 isrc::input_name(input_source)
             );
+            false
         }
     }
 }
@@ -446,9 +511,9 @@ fn evaluate_state(
     }
 
     if any_present && !state.local_active {
-        switch_input(monitor, state, ui_tx, local_input, true);
+        attempt_switch(monitor, state, ui_tx, local_input, true);
     } else if !any_present && state.local_active {
-        switch_input(monitor, state, ui_tx, remote_input, false);
+        attempt_switch(monitor, state, ui_tx, remote_input, false);
     } else {
         set_status(
             ui_tx,
@@ -459,6 +524,109 @@ fn evaluate_state(
             },
         );
     }
+}
+
+/// Switches the input and, when the display did not take it, schedules a
+/// retry on the backoff ladder.
+///
+/// The failure this exists for is the hotplug race: attaching a machine makes
+/// the monitor re-train its link, and for a moment it stops answering DDC/CI,
+/// so ddcutil finds no display and the write fails. A second later the same
+/// write succeeds — but the engine only acts on a USB edge, and none follows,
+/// so the monitor stayed on the old input until the machine was re-plugged.
+fn attempt_switch(
+    monitor: &dyn Monitor,
+    state: &mut EngineState,
+    ui_tx: &Sender<UiEvent>,
+    input_source: u8,
+    is_local: bool,
+) {
+    if switch_input(monitor, state, ui_tx, input_source, is_local) {
+        // A successful attempt answers whatever was still pending (the user
+        // may also have switched by hand in the meantime).
+        state.pending = None;
+        return;
+    }
+    if !state.schedule_retry(input_source, is_local) {
+        set_status(
+            ui_tx,
+            format!(
+                "Could not switch monitor to {}",
+                isrc::input_name(input_source)
+            ),
+        );
+        log::warn!(
+            "Giving up on {} ({}) after {} attempts",
+            isrc::input_name(input_source),
+            if is_local { "local" } else { "remote" },
+            RETRY_DELAYS.len() + 1
+        );
+    }
+}
+
+impl EngineState {
+    /// Arms the retry timer for a switch that just failed; returns `false`
+    /// when the backoff ladder is spent and no further attempt is scheduled.
+    fn schedule_retry(&mut self, input: u8, is_local: bool) -> bool {
+        // A fresh failure restarts the ladder; continuing an existing pending
+        // switch keeps climbing it.
+        let next_retry = match self.pending {
+            Some(pending) if pending.input == input && pending.is_local == is_local => {
+                pending.next_retry
+            }
+            _ => 0,
+        };
+        if next_retry >= RETRY_DELAYS.len() {
+            self.pending = None;
+            return false;
+        }
+        let delay = RETRY_DELAYS[next_retry];
+        self.pending = Some(PendingSwitch {
+            input,
+            is_local,
+            next_retry: next_retry + 1,
+            due: Instant::now() + delay,
+        });
+        log::info!(
+            "Will retry switching to {} ({}) in {}s",
+            isrc::input_name(input),
+            if is_local { "local" } else { "remote" },
+            delay.as_secs()
+        );
+        true
+    }
+}
+
+/// Runs the pending retry when its timer fires.
+///
+/// The retry is dropped when the world moved on since the failure: a split
+/// mode was turned on, or the tracked devices switched sides (the queued
+/// switch would drag the monitor back to a machine that is no longer on it).
+/// A fresh evaluation then decides, rather than a stale timer.
+fn retry_pending(
+    now_local: bool,
+    monitor: &dyn Monitor,
+    state: &mut EngineState,
+    ui_tx: &Sender<UiEvent>,
+) {
+    let Some(pending) = state.pending else {
+        return;
+    };
+    if state.is_pip_active() {
+        log::debug!("Dropping pending switch: PiP/PBP is active");
+        state.pending = None;
+        return;
+    }
+    if now_local != pending.is_local {
+        log::debug!(
+            "Dropping pending switch to {}: the devices are now on {}",
+            isrc::input_name(pending.input),
+            if now_local { "local" } else { "remote" }
+        );
+        state.pending = None;
+        return;
+    }
+    attempt_switch(monitor, state, ui_tx, pending.input, pending.is_local);
 }
 
 /// Queries the monitor's current PiP mode; failures only set the failed flag
@@ -580,6 +748,9 @@ mod tests {
         accept_pip: bool,
         pip_writes: RefCell<Vec<PipMode>>,
         read_back_resets: Cell<u32>,
+        /// Number of upcoming writes that fail before `outcome` applies,
+        /// emulating a display that is still re-training its link.
+        fail_next: Cell<u32>,
     }
 
     impl FakeMonitor {
@@ -594,7 +765,14 @@ mod tests {
                 accept_pip: true,
                 pip_writes: RefCell::new(Vec::new()),
                 read_back_resets: Cell::new(0),
+                fail_next: Cell::new(0),
             }
+        }
+
+        /// Fails the next `count` writes, then behaves as configured.
+        fn failing_writes(self, count: u32) -> Self {
+            self.fail_next.set(count);
+            self
         }
 
         fn with_input(self, input: Option<u8>) -> Self {
@@ -638,6 +816,11 @@ mod tests {
     impl Monitor for FakeMonitor {
         fn set_input_source(&self, logical: u8) -> InputSwitchOutcome {
             self.writes.borrow_mut().push(logical);
+            let remaining = self.fail_next.get();
+            if remaining > 0 {
+                self.fail_next.set(remaining - 1);
+                return InputSwitchOutcome::Failed;
+            }
             self.outcome.get()
         }
 
@@ -935,6 +1118,131 @@ mod tests {
 
         assert_eq!(state.last_set_input, None);
         assert!(last_status(&drain(&rx)).contains("Failed to switch"));
+    }
+
+    /// The regression this guards: a hotplug makes the display drop DDC/CI for
+    /// a moment, the write fails, and without a retry the monitor stays on the
+    /// old input until the machine is unplugged and plugged back in.
+    #[test]
+    fn failed_switch_is_scheduled_for_retry() {
+        let config = config(InputSwitchProtocol::Lg, &["046d:c52b"]);
+        let monitor = FakeMonitor::new()
+            .with_outcome(InputSwitchOutcome::Failed)
+            .failing_writes(1);
+        let (tx, _rx) = channel();
+        let mut state = EngineState::new();
+        state.local_active = false;
+
+        evaluate_state(
+            &config,
+            &[device("046d", "c52b", "USB Receiver")],
+            &mut state,
+            &tx,
+            &monitor,
+        );
+
+        let pending = state.pending.expect("a failed switch must be retried");
+        assert_eq!(pending.input, isrc::DISPLAY_PORT);
+        assert!(pending.is_local);
+        assert!(!state.local_active, "nothing switched yet");
+    }
+
+    #[test]
+    fn retry_switches_without_a_new_usb_edge() {
+        let monitor = FakeMonitor::new()
+            .with_outcome(InputSwitchOutcome::Unverified)
+            .failing_writes(1);
+        let (tx, rx) = channel();
+        let mut state = EngineState::new();
+
+        // First attempt fails and arms the timer.
+        attempt_switch(&monitor, &mut state, &tx, isrc::DISPLAY_PORT, true);
+        assert!(state.pending.is_some());
+        assert!(!state.local_active);
+
+        // The display answers again: the timer fires with no USB event.
+        retry_pending(true, &monitor, &mut state, &tx);
+
+        assert_eq!(
+            monitor.writes(),
+            vec![isrc::DISPLAY_PORT, isrc::DISPLAY_PORT]
+        );
+        assert!(state.local_active, "the retry must land the switch");
+        assert_eq!(state.last_set_input, Some(isrc::DISPLAY_PORT));
+        assert!(
+            state.pending.is_none(),
+            "a success clears the pending retry"
+        );
+        assert!(statuses(&drain(&rx))
+            .iter()
+            .any(|status| status.contains("Monitor set to DisplayPort")));
+    }
+
+    #[test]
+    fn retry_backoff_climbs_then_gives_up() {
+        let monitor = FakeMonitor::new().with_outcome(InputSwitchOutcome::Failed);
+        let (tx, rx) = channel();
+        let mut state = EngineState::new();
+
+        attempt_switch(&monitor, &mut state, &tx, isrc::DISPLAY_PORT, true);
+        // Walk the whole ladder: every retry fails, so the delay index climbs
+        // and the engine eventually stops instead of hammering the display.
+        let mut delays = Vec::new();
+        while let Some(pending) = state.pending {
+            delays.push(RETRY_DELAYS[pending.next_retry - 1]);
+            retry_pending(true, &monitor, &mut state, &tx);
+        }
+
+        assert_eq!(delays, RETRY_DELAYS.to_vec());
+        assert_eq!(
+            monitor.writes().len(),
+            RETRY_DELAYS.len() + 1,
+            "the first attempt plus one write per retry, then give up"
+        );
+        assert!(last_status(&drain(&rx)).contains("Could not switch monitor"));
+    }
+
+    #[test]
+    fn retry_is_dropped_when_pip_becomes_active() {
+        let monitor = FakeMonitor::new().with_outcome(InputSwitchOutcome::Failed);
+        let (tx, _rx) = channel();
+        let mut state = EngineState::new();
+
+        attempt_switch(&monitor, &mut state, &tx, isrc::DISPLAY_PORT, true);
+        let writes_before = monitor.writes().len();
+
+        state.pip_mode = PipMode::Pbp;
+        retry_pending(true, &monitor, &mut state, &tx);
+
+        assert!(state.pending.is_none());
+        assert_eq!(
+            monitor.writes().len(),
+            writes_before,
+            "no switch while a split mode is active"
+        );
+    }
+
+    /// A retry queued for one side must not drag the monitor back when the
+    /// devices moved to the other machine while the timer was waiting.
+    #[test]
+    fn retry_is_dropped_when_the_devices_moved_away() {
+        let monitor = FakeMonitor::new().with_outcome(InputSwitchOutcome::Failed);
+        let (tx, _rx) = channel();
+        let mut state = EngineState::new();
+
+        // The switch-to-local failed and is waiting to be retried.
+        attempt_switch(&monitor, &mut state, &tx, isrc::DISPLAY_PORT, true);
+        let writes_before = monitor.writes().len();
+
+        // The user plugged the peripherals into the other machine meanwhile.
+        retry_pending(false, &monitor, &mut state, &tx);
+
+        assert!(state.pending.is_none(), "the stale retry is dropped");
+        assert_eq!(
+            monitor.writes().len(),
+            writes_before,
+            "no write once the devices are on the remote side"
+        );
     }
 
     #[test]

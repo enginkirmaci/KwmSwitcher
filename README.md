@@ -15,6 +15,14 @@ Rewritten from the original C#/Avalonia version in **Rust** with
 - **Automatic input switching** — polls `/sys/bus/usb/devices`, diffs the
   device set, and switches the monitor input when a tracked device appears or
   disappears (3 s switch cooldown prevents flapping).
+- **Retries a failed switch** — a monitor stops answering DDC/CI for a moment
+  while it re-trains its link after a hotplug, so the first write can fail with
+  "No displays implementing DDC/CI found". That is transient, so a failed
+  switch is retried on its own timer (1 s, 2 s, 4 s, 8 s) instead of waiting
+  for the next USB event, which would never come — previously that race left
+  the monitor on the old input until the machine was unplugged and re-plugged.
+  A retry is dropped if PiP/PBP turns on or the devices move to the other
+  machine while it waits.
 - **PiP / PBP awareness (LG)** — reads the monitor's PiP mode over LG's
   vendor register; auto-switching is suspended while PiP/PBP is active, and
   the main window / tray menu can toggle it. Standard DDC/CI has no PiP VCP
