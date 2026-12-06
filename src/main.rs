@@ -3,6 +3,8 @@
 //! Process modes:
 //! - default: the gpui tray application
 //! - `--supervise`: run the external supervisor (spawn + relaunch on crash)
+//! - `--autostart`: the app was started by the login entries; pass it on so a
+//!   duplicate login launch exits instead of opening the main window
 //! - `--crash-test [native|managed]`: deliberately crash, to exercise the
 //!   supervisor's relaunch behavior
 
@@ -29,6 +31,17 @@ fn main() {
         std::process::exit(code);
     }
 
+    // `--autostart` marks a launch by the login entries (the .desktop file, the
+    // Hyprland block). The supervisor forwards it to the child (it only strips
+    // `--supervise`), and the child strips it here before anything else reads
+    // argv, so the tag never reaches the crash-test parser.
+    let launched_by_autostart = args.iter().any(|arg| arg == autostart::AUTOSTART_ARG);
+    let args: Vec<String> = args
+        .iter()
+        .filter(|arg| arg.as_str() != autostart::AUTOSTART_ARG)
+        .cloned()
+        .collect();
+
     logging::init(paths::log_file(), log::LevelFilter::Debug);
     // A detached tray app has no terminal; but under a debugger (set
     // KWMSWITCHER_KEEP_STDERR=1) keep OS stderr so panic backtraces reach
@@ -49,9 +62,16 @@ fn main() {
 
     log::debug!("Starting KwmSwitcher application");
     if !instance::acquire() {
-        // Another copy owns the app: ask it for its window, then exit 0 so a
-        // supervising parent does not treat the hand-off as a crash.
-        if instance::notify_running_instance() {
+        // Another copy owns the app. Exit 0 either way, so a supervising
+        // parent does not treat the hand-off as a crash.
+        //
+        // Only a launch the user asked for (launcher, terminal) may pop the
+        // window: at login the entries start the app twice, and a duplicate
+        // that still forwarded "open your window" would defeat Start minimized
+        // to tray. A login duplicate exits silently.
+        if launched_by_autostart {
+            log::info!("Another KwmSwitcher instance is running; this autostart copy exits");
+        } else if instance::notify_running_instance() {
             log::info!("Another KwmSwitcher instance is running; asked it to open its window");
         } else {
             log::info!("Another KwmSwitcher instance is already running; exiting");

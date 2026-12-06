@@ -74,15 +74,24 @@ hicolor icons, then starts `kwmswitcher --supervise`. Set `PREFIX=/usr/local`
 to install elsewhere, or pass `--no-start` to install only.
 
 A second launch — from the launcher or a terminal — asks the running instance
-to open its window instead of starting a second engine. The app keeps the
-login autostart entries in sync itself (XDG autostart, plus the Omarchy
-Hyprland block when `OMARCHY_PATH` is set).
+to open its window instead of starting a second engine. A launch made by the
+login entries themselves is tagged `--autostart` and exits silently when the
+app already runs, so a duplicate autostart launch never pops the window and
+"Start minimized to tray" holds.
+
+The app keeps the login autostart entries in sync itself: the XDG `.desktop`
+file always, plus the Omarchy Hyprland block **only** where the session does
+not consume XDG autostart. systemd/uwsm sessions run
+`systemd-xdg-autostart-generator`, so they get the `.desktop` unit and no
+Hyprland line — writing both would start the app twice at login, and the
+second copy used to open the window.
 
 ## Usage
 
 ```
 kwmswitcher                 # run the app (starts minimized to tray by default)
 kwmswitcher --supervise     # run under the built-in crash supervisor
+kwmswitcher --autostart     # what the login entries run (see above)
 kwmswitcher --crash-test [native|managed]   # deliberately crash (tests the supervisor)
 ```
 
